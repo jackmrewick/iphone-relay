@@ -53,13 +53,13 @@ def review(url, rec, c):
         st.warning(
             "Your previous review remains on the board until you approve this revision."
         )
-    if rec.get("origin") == "Search index":
+    if rec.get("origin") in ("Search index", "Public search"):
         st.warning(
             "Search results can be outdated. Check this exact listing before approving."
         )
     st.dataframe(
         [
-            {"Field": name.replace("_", " ").title(), "AI extraction": fields[name]}
+            {"Field": name.replace("_", " ").title(), "Draft details": fields[name]}
             for name in ai.details + ["ownership_warning"]
         ],
         hide_index=True,
@@ -174,7 +174,7 @@ def render(c, snapshot):
     current = files()
     mode = st.radio(
         "AI workspace",
-        ["Import", "Review library", "Find deals", "Web research"],
+        ["Import", "Local search", "Review library", "Find deals", "Web research"],
         horizontal=True,
         label_visibility="collapsed",
     )
@@ -253,6 +253,8 @@ def render(c, snapshot):
                 match = False
             if match:
                 review(active, current[active], c)
+    elif mode == "Local search":
+        discover(current, c)
     elif mode == "Review library":
         st.caption(
             "Your imports remain here beyond the 24-hour feed. Verify old offers before acting."
@@ -360,3 +362,246 @@ def render(c, snapshot):
             st.text(answer)
             for n, link in enumerate(links, 1):
                 st.link_button(f"Source {n} · " + ai.urlsplit(link).hostname, link)
+
+
+# Public search index only. No browser session, private API, page downloads or cookies.
+import json
+
+TOWNS = [
+    "Wayne",
+    "Totowa",
+    "Pompton Lakes",
+    "Little Falls",
+    "Paterson",
+    "Clifton",
+    "Passaic",
+    "Montclair",
+    "Fair Lawn",
+    "Paramus",
+    "Hackensack",
+    "Ridgewood",
+    "Newark",
+    "Parsippany",
+    "Morristown",
+    "Jersey City",
+    "Hoboken",
+    "West Orange",
+    "Bloomfield",
+    "Denville",
+    "Oakland",
+    "Mahwah",
+    "West Milford",
+    "Lincoln Park",
+    "Butler",
+    "Rockaway",
+    "Livingston",
+    "Fort Lee",
+    "Garfield",
+    "Nutley",
+    "Wanaque",
+    "Boonton",
+    "Woodland Park",
+    "Riverdale",
+    "Pequannock",
+]
+
+
+def public_leads(term, area):
+    token = os.getenv("TAVILY_API_KEY", "").strip()
+    if not token:
+        raise ai.Problem(
+            "Add TAVILY_API_KEY to Streamlit Secrets for public search. Gemini alone does not provide this connection."
+        )
+    result = ai.post_json(
+        "Tavily",
+        "https://api.tavily.com/search",
+        {"Authorization": "Bearer " + token},
+        dict(
+            query=f"site:facebook.com/marketplace/item/ {term} for sale {area} NJ",
+            search_depth="basic",
+            include_domains=["facebook.com"],
+            max_results=20,
+            auto_parameters=False,
+            include_answer=False,
+            include_raw_content=False,
+        ),
+    )
+    leads = {}
+    for r in (result.get("results") or [])[:20]:
+        if not isinstance(r, dict):
+            continue
+        try:
+            source, url = ai.canonical(str(r.get("url", "")))
+        except ai.Problem:
+            continue
+        if source != "Facebook" or url in leads:
+            continue
+        title = str(r.get("title") or "")[:320]
+        text = title + " " + str(r.get("content") or "")[:950]
+        if not re.search(r"\biphone\b|\biphone\d", text, re.I):
+            continue
+        if re.search(
+            r"\b(sold|shipping only|out of stock|unavailable|case for|screen protector|wanted|looking to buy|box only|replica)\b",
+            title,
+            re.I,
+        ):
+            continue
+        town = next(
+            (
+                x
+                for x in TOWNS
+                if re.search(
+                    r"\b" + re.escape(x) + r"\s*,?\s+(?:NJ|New Jersey)\b", text, re.I
+                )
+            ),
+            None,
+        )
+        if not town:
+            continue
+        k = e.identify(title) or e.identify(str(r.get("content", ""))[:550])
+        if not k and not re.search(r"iphone\s*(1[1-7]|air)", text, re.I):
+            continue
+        amounts = set(re.findall(r"\$\s*([\d,]+(?:\.\d{1,2})?)", text))
+        ask = None
+        if len(amounts) == 1 and not re.search(
+            r"down payment|/mo|per month", text, re.I
+        ):
+            try:
+                ask = e.money(next(iter(amounts)).replace(",", "")) or None
+            except ValueError:
+                pass
+        risk = e.risk(text)
+        g = e.grade(text)
+        if g == "Fair" and not re.search(r"\bfair\b|scratch|dent|wear", text, re.I):
+            g = ai.unknown
+        network = (
+            "Locked"
+            if re.search(r"\blocked\b|not unlocked", text, re.I)
+            else "Unlocked" if re.search(r"\bunlocked\b", text, re.I) else ai.unknown
+        )
+        fields = dict.fromkeys(ai.details, ai.unknown)
+        fields.update(
+            phone=" · ".join(k) if k else ai.unknown,
+            grade=g,
+            ask=ask,
+            shipping=None,
+            network=network,
+            town=town + ", NJ",
+            ownership_warning=(
+                "Warning"
+                if risk == "Lock / ownership language"
+                else "No explicit warning"
+            ),
+            concerns=risk or "Only a public search excerpt was available.",
+            questions="Confirm town, pickup, price, capacity, condition, ownership and availability.",
+        )
+        leads[url] = dict(
+            fields=fields,
+            origin="Public search",
+            updated=int(time.time()),
+            pending=True,
+            rev=uuid.uuid4().hex,
+        )
+    return leads
+
+
+def store_leads(rows):
+    ai.read_files()
+    n = 0
+    with db.connect() as sql:
+        for url, rec in rows.items():
+            n += sql(
+                "INSERT INTO relay_files(url,payload,updated) VALUES(?,?,?) ON CONFLICT(url) DO NOTHING",
+                (url, json.dumps(rec), rec["updated"]),
+            ).rowcount
+    return n
+
+
+def discover(current, c):
+    st.subheader("Find nearby iPhones")
+    st.caption(
+        "Public Facebook item links from Tavily. Filters for explicit mentions of 35 nearby NJ towns. Town mentions are clues only. Check distance, seller and availability yourself. No Facebook login or direct Marketplace feed."
+    )
+    a, b = st.columns(2)
+    term = a.selectbox("Phone", ["iPhone", *e.models])
+    area = b.selectbox("Search near", TOWNS)
+    st.caption(
+        "One basic search per click. No Gemini calls. Saved searches are drafts until you verify them."
+    )
+    if st.button("Search Facebook listings", type="primary"):
+        st.session_state.pop("found_fb", None)
+        with st.spinner("Checking public results for nearby towns…"):
+            st.session_state.found_fb = (term, area, public_leads(term, area))
+    if "found_fb" in st.session_state:
+        t, a, rows = st.session_state.found_fb
+        if (t, a) == (term, area):
+            if not rows:
+                st.info(
+                    "No qualifying indexed links found. Try Clifton or Paterson, or use a broader phone search. Facebook may still show offers in its own app."
+                )
+            else:
+                fresh = {u: r for u, r in rows.items() if u not in current}
+                st.caption(f"{len(rows)} local leads · {len(fresh)} new")
+                for u, r in rows.items():
+                    f = r["fields"]
+                    amount = (
+                        "Price unknown" if f["ask"] is None else f"${f['ask']:,.2f}"
+                    )
+                    with st.container(border=True):
+                        st.write(f["phone"] + " · " + f["town"] + " · " + amount)
+                        st.link_button("Open on Facebook ↗", u)
+                        if u in fresh:
+                            if st.button("Save draft", key="lead" + u):
+                                store_leads({u: r})
+                                st.rerun()
+                        else:
+                            st.caption("Already in library")
+                if fresh and st.button("Save all new drafts"):
+                    store_leads(fresh)
+                    st.rerun()
+    pending = {
+        u: r
+        for u, r in current.items()
+        if r.get("origin") == "Public search" and r.get("pending")
+    }
+    if pending:
+        st.subheader("Saved search drafts")
+        choice = st.selectbox(
+            "Select a phone",
+            list(pending),
+            format_func=lambda u: pending[u]["fields"]["town"]
+            + " · "
+            + pending[u]["fields"]["phone"]
+            + " · "
+            + u.split("/")[-1],
+        )
+        review(choice, pending[choice], c)
+
+
+def scheduled_search():
+    if not os.getenv("DATABASE_URL"):
+        raise SystemExit("Set DATABASE_URL in Actions secrets.")
+    from datetime import datetime, timezone
+
+    index = int(time.time() // 14400)
+    area = ["Wayne", "Paterson", "Clifton", "Montclair", "Paramus", "Parsippany"][
+        index % 6
+    ]
+    results = public_leads("iPhone", area)
+    print(
+        "Search area",
+        area,
+        "eligible",
+        len(results),
+        "new drafts",
+        store_leads(results),
+    )
+
+
+if __name__ == "__main__":
+    try:
+        scheduled_search()
+    except ai.Problem as exc:
+        raise SystemExit(str(exc))
+    except Exception as exc:
+        raise SystemExit(db.diagnosis(exc))
