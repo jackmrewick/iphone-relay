@@ -406,7 +406,7 @@ TOWNS = [
 ]
 
 
-def public_leads(term, area):
+def public_leads(term, area, include_uncertain=False):
     token = os.getenv("TAVILY_API_KEY", "").strip()
     if not token:
         raise ai.Problem(
@@ -456,7 +456,7 @@ def public_leads(term, area):
             ),
             None,
         )
-        if not town:
+        if not town and not include_uncertain:
             continue
         k = e.identify(title) or e.identify(str(r.get("content", ""))[:550])
         if not k and not re.search(r"iphone\s*(1[1-7]|air)", text, re.I):
@@ -486,7 +486,7 @@ def public_leads(term, area):
             ask=ask,
             shipping=None,
             network=network,
-            town=town + ", NJ",
+            town=town + ", NJ" if town else ai.unknown,
             ownership_warning=(
                 "Warning"
                 if risk == "Lock / ownership language"
@@ -495,7 +495,11 @@ def public_leads(term, area):
             concerns=risk or "Only a public search excerpt was available.",
             questions="Confirm town, pickup, price, capacity, condition, ownership and availability.",
         )
+        model_hint = next(
+            (m for m, p in e.patterns.items() if p.search(text.lower())), "iPhone"
+        )
         leads[url] = dict(
+            model_hint=model_hint + " · storage unverified",
             fields=fields,
             origin="Public search",
             updated=int(time.time()),
@@ -517,48 +521,202 @@ def store_leads(rows):
     return n
 
 
+def quality(r):
+    f = r["fields"]
+    return (
+        f["town"] != ai.unknown,
+        f["phone"] != ai.unknown,
+        f["ask"] is not None,
+        f["grade"] != ai.unknown,
+    )
+
+
+def multi_search(term, areas, progress):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    out, errors = {}, []
+    done = 0
+    # Bound concurrent requests and stop subsequent batches on quota or credential errors.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for i in range(0, len(areas), 3):
+            jobs = {
+                pool.submit(public_leads, term, town, True): town
+                for town in areas[i : i + 3]
+            }
+            stop = False
+            for job in as_completed(jobs):
+                try:
+                    for u, r in job.result().items():
+                        if u not in out or quality(r) > quality(out[u]):
+                            out[u] = r
+                except ai.Problem as err:
+                    errors.append(jobs[job] + " · " + str(err))
+                    if re.search(
+                        r"HTTP (?:400|401|403|429|432|433)|TAVILY_API_KEY", str(err)
+                    ):
+                        stop = True
+                done += 1
+                progress(done, len(areas))
+            if stop:
+                break
+    return (
+        dict(sorted(out.items(), key=lambda pair: quality(pair[1]), reverse=True)),
+        errors,
+        done,
+    )
+
+
+def label_for(u, r):
+    f = r["fields"]
+    price = "Ask unknown" if not f["ask"] else f"${f['ask']:,.2f}"
+    name = (
+        f["phone"]
+        if f["phone"] != ai.unknown
+        else r.get("model_hint", "iPhone · storage unknown")
+    )
+    return (
+        f"{name}  ·  {price}  ·  "
+        + (f["town"] if f["town"] != ai.unknown else "Location unverified")
+        + "  ·  #"
+        + u.split("/")[-1][-6:]
+    )
+
+
+def post_to_board(u, r):
+    # Preserve prior edits and approvals. This is a board placement, never an assertion of verification.
+    with db.connect() as sql:
+        row = sql("SELECT payload FROM relay_files WHERE url=?", (u,)).fetchone()
+        old = json.loads(row[0]) if row else {}
+        if old.get("approved") or old.get("on_board"):
+            return
+        if old.get("fields"):
+            r = old
+        r = dict(r, on_board=True, pending=True)
+        if row:
+            sql(
+                "UPDATE relay_files SET payload=?,updated=? WHERE url=? AND payload=?",
+                (json.dumps(r), int(time.time()), u, row[0]),
+            )
+        else:
+            sql(
+                "INSERT INTO relay_files(url,payload,updated) VALUES(?,?,?) ON CONFLICT(url) DO NOTHING",
+                (u, json.dumps(r), int(time.time())),
+            )
+
+
+def board_button(u, r, current, prefix):
+    saved = current.get(u, {})
+    if saved.get("approved"):
+        st.caption("Already on Deal board · " + saved["approved"]["status"])
+    elif saved.get("on_board"):
+        st.success("Added to Deal board → Local review")
+    elif st.button("Add to Deal board", key=prefix + u, type="primary"):
+        post_to_board(u, r)
+        st.rerun()
+
+
+def board_review(records, c):
+    selected = {
+        u: r
+        for u, r in records.items()
+        if r.get("on_board") and not r.get("approved") and r.get("fields")
+    }
+    if not selected:
+        return
+    with st.expander(
+        f"Local review · {len(selected)} awaiting verification", expanded=True
+    ):
+        st.caption(
+            "Directly added from Local search. Confirm details before ranking. The town may be a mention only."
+        )
+        u = st.selectbox(
+            "Local listing",
+            list(selected),
+            format_func=lambda u: label_for(u, selected[u]),
+            key="local_board_pick",
+        )
+        if st.button("Move back to Review library", key="back" + u):
+            update(u, dict(selected[u], on_board=False))
+            st.rerun()
+        review(u, selected[u], c)
+
+
 def discover(current, c):
     st.subheader("Find nearby iPhones")
     st.caption(
-        "Public Facebook item links from Tavily. Filters for explicit mentions of 35 nearby NJ towns. Town mentions are clues only. Check distance, seller and availability yourself. No Facebook login or direct Marketplace feed."
+        "Search public Facebook item links via Tavily. Location mentions are clues. Check pickup distance in the original listing."
     )
     a, b = st.columns(2)
     term = a.selectbox("Phone", ["iPhone", *e.models])
-    area = b.selectbox("Search near", TOWNS)
-    st.caption(
-        "One basic search per click. No Gemini calls. Saved searches are drafts until you verify them."
+    all_towns = b.checkbox("All 35 towns", value=False)
+    areas = (
+        TOWNS if all_towns else st.multiselect("Search near", TOWNS, default=["Wayne"])
     )
-    if st.button("Search Facebook listings", type="primary"):
-        st.session_state.pop("found_fb", None)
-        with st.spinner("Checking public results for nearby towns…"):
-            st.session_state.found_fb = (term, area, public_leads(term, area))
-    if "found_fb" in st.session_state:
-        t, a, rows = st.session_state.found_fb
-        if (t, a) == (term, area):
-            if not rows:
-                st.info(
-                    "No qualifying indexed links found. Try Clifton or Paterson, or use a broader phone search. Facebook may still show offers in its own app."
-                )
-            else:
-                fresh = {u: r for u, r in rows.items() if u not in current}
-                st.caption(f"{len(rows)} local leads · {len(fresh)} new")
-                for u, r in rows.items():
-                    f = r["fields"]
-                    amount = (
-                        "Price unknown" if f["ask"] is None else f"${f['ask']:,.2f}"
-                    )
-                    with st.container(border=True):
-                        st.write(f["phone"] + " · " + f["town"] + " · " + amount)
+    st.caption(
+        f"Up to {len(areas)} basic Tavily credits per search · no Gemini calls. Results are combined by listing ID."
+    )
+    if st.button("Search Facebook listings", type="primary", disabled=not areas):
+        if not os.getenv("TAVILY_API_KEY", "").strip():
+            raise ai.Problem("Add TAVILY_API_KEY to Streamlit Secrets.")
+        bar = st.progress(0)
+        result = multi_search(
+            term,
+            areas,
+            lambda n, total: bar.progress(
+                n / total, text=f"{n} of {total} towns checked"
+            ),
+        )
+        bar.empty()
+        st.session_state.search_batch = (term, tuple(areas), result)
+        st.session_state["public_page"] = 1
+    if "search_batch" in st.session_state:
+        t, a, (rows, errors, done) = st.session_state.search_batch
+        st.caption(
+            f"Last search · {t} · {done-len(errors)} of {len(a)} towns completed · {len(rows)} unique items"
+        )
+        if errors:
+            st.warning(
+                "Some searches failed. Successful matches are shown. " + errors[0]
+            )
+        nearby = {u: r for u, r in rows.items() if r["fields"]["town"] != ai.unknown}
+        others = {u: r for u, r in rows.items() if r["fields"]["town"] == ai.unknown}
+        if not rows:
+            st.info(
+                "No indexed iPhone item links found. Facebook may have more inside its own app."
+            )
+        else:
+            include = st.checkbox(
+                f"Include {len(others)} location-unverified matches (possibly outside NJ)",
+                value=not nearby,
+                key="include_location" + str(not nearby),
+            )
+            displayed = {**nearby, **others} if include else nearby
+            st.caption(
+                f"{len(nearby)} named NJ town matches · {len(others)} location unverified"
+            )
+            pages = max(1, (len(displayed) + 11) // 12)
+            if st.session_state.get("public_page", 1) > pages:
+                st.session_state["public_page"] = 1
+            page = (
+                st.number_input("Page", 1, pages, key="public_page") if pages > 1 else 1
+            )
+            for u, r in list(displayed.items())[(page - 1) * 12 : page * 12]:
+                with st.container(border=True):
+                    st.write(label_for(u, r))
+                    left, right = st.columns(2)
+                    with left:
                         st.link_button("Open on Facebook ↗", u)
-                        if u in fresh:
-                            if st.button("Save draft", key="lead" + u):
-                                store_leads({u: r})
-                                st.rerun()
-                        else:
-                            st.caption("Already in library")
-                if fresh and st.button("Save all new drafts"):
-                    store_leads(fresh)
-                    st.rerun()
+                    with right:
+                        board_button(u, r, current, "result")
+                    if u not in current and st.button(
+                        "Save draft only", key="draft" + u
+                    ):
+                        store_leads({u: r})
+                        st.rerun()
+            fresh = {u: r for u, r in displayed.items() if u not in current}
+            if fresh and st.button(f"Save all {len(fresh)} new drafts to library"):
+                store_leads(fresh)
+                st.rerun()
     pending = {
         u: r
         for u, r in current.items()
@@ -569,12 +727,9 @@ def discover(current, c):
         choice = st.selectbox(
             "Select a phone",
             list(pending),
-            format_func=lambda u: pending[u]["fields"]["town"]
-            + " · "
-            + pending[u]["fields"]["phone"]
-            + " · "
-            + u.split("/")[-1],
+            format_func=lambda u: label_for(u, pending[u]),
         )
+        board_button(choice, pending[choice], current, "saved")
         review(choice, pending[choice], c)
 
 

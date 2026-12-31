@@ -56,7 +56,7 @@ def login():
 if st.session_state.get("until", 0) < time.time():
     with st.columns([1, 2, 1])[1]:
         hero(
-            "iPhone deal desk · Build 2.1",
+            "iPhone deal desk · Build 2.2",
             "Sign in to review your watchlist and resale estimates.",
         )
         with st.form("login"):
@@ -225,11 +225,13 @@ def board():
         "Compare local and Swappa profits • 24h feed + reviewed imports • USD",
     )
     if not sample:
-        items = relay_ai.merged(items, desk.files())
+        records = desk.files()
+        items = relay_ai.merged(items, records)
+        desk.board_review(records, c)
         status(notes)
     if not items:
         st.info(
-            "No recent listings. Add a listing, connect a scanner or switch on Sample data in the sidebar."
+            "No ranked listings yet. Verify any Local review entries above or add a listing."
         )
         return
     a, b, h = st.columns([2, 2, 3])
